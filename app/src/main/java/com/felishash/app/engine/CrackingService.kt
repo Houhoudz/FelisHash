@@ -73,10 +73,7 @@ class CrackingService : Service() {
                 Triple(state, tel, cracked.size)
             }.collectLatest { (state, tel, crackedCount) ->
                 when (state) {
-                    SessionState.RUNNING,
-                    SessionState.STARTING,
-                    SessionState.PREPARING_ASSETS,
-                    SessionState.PAUSED -> {
+                    SessionState.RUNNING, SessionState.STARTING, SessionState.PREPARING_ASSETS, SessionState.PAUSED -> {
                         val isPaused = state == SessionState.PAUSED
                         val speed = if (tel.speedHps > 0.0) formatHashrate(tel.speedHps) else "Warming up"
                         val pct = (tel.progressPercent * 100f).toInt().coerceIn(0, 100)
@@ -126,6 +123,8 @@ class CrackingService : Service() {
         }
     }
 
+    // ---- Silent audio: keeps XOS/MIUI from freezing the process ----
+
     private fun startSilentAudio() {
         if (silentTrack != null) return
         try {
@@ -158,6 +157,8 @@ class CrackingService : Service() {
             track.play()
             silentTrack = track
         } catch (_: Exception) {
+            // If audio init fails, cracking still proceeds; it just loses
+            // the active-media priority hint.
         }
     }
 
@@ -172,23 +173,6 @@ class CrackingService : Service() {
         silentTrack = null
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock == null) {
-            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FelisHash:engine")
-            wakeLock?.setReferenceCounted(false)
-        }
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire()
-        }
-    }
-
-    private fun releaseWakeLock() {
-        if (wakeLock?.isHeld == true) {
-            wakeLock?.release()
-        }
-    }
-
     private fun buildNotification(
         title: String,
         text: String,
@@ -196,65 +180,100 @@ class CrackingService : Service() {
         indeterminate: Boolean,
         isPaused: Boolean
     ): Notification {
-        val stopIntent = Intent(this, CrackingService::class.java).setAction(ACTION_STOP)
-        val pauseIntent = Intent(this, CrackingService::class.java).setAction(ACTION_TOGGLE_PAUSE)
-        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-
-        val contentIntent = PendingIntent.getActivity(
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
-            pendingFlags
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stopPending = PendingIntent.getService(this, 1, stopIntent, pendingFlags)
-        val pausePending = PendingIntent.getService(this, 2, pauseIntent, pendingFlags)
+
+        val pauseIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, CrackingService::class.java).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, CrackingService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openPending)
             .setProgress(100, (progress * 100f).toInt().coerceIn(0, 100), indeterminate)
-            .setContentIntent(contentIntent)
             .addAction(
                 0,
                 if (isPaused) "Resume" else "Pause",
-                pausePending
+                pauseIntent
             )
-            .addAction(0, "Stop", stopPending)
+            .addAction(0, "Stop", stopIntent)
             .build()
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "FelisHash Engine",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            setShowBadge(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "GPU Hash Cracking",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Live telemetry for background FelisHash cracking jobs"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
         }
-        manager.createNotificationChannel(channel)
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FelisHash::ComputeWakeLock").apply {
+            acquire(60 * 60 * 1000L) // 1 hour guard timeout
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
     }
 
     override fun onDestroy() {
-        scope.cancel()
-        stopSilentAudio()
         releaseWakeLock()
+        stopSilentAudio()
+        scope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val CHANNEL_ID = "felishash_engine"
-        private const val NOTIFICATION_ID = 4001
-        const val ACTION_STOP = "com.felishash.app.ACTION_STOP"
-        const val ACTION_TOGGLE_PAUSE = "com.felishash.app.ACTION_TOGGLE_PAUSE"
+        private const val CHANNEL_ID = "felishash_cracking"
+        private const val NOTIFICATION_ID = 4096
+        const val ACTION_START = "com.felishash.app.action.START"
+        const val ACTION_STOP = "com.felishash.app.action.STOP"
+        const val ACTION_TOGGLE_PAUSE = "com.felishash.app.action.TOGGLE_PAUSE"
+
+        fun start(context: Context) {
+            val intent = Intent(context, CrackingService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
     }
 }
