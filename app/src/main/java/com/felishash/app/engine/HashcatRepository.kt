@@ -90,7 +90,6 @@ class HashcatRepository(private val appContext: Context) {
                 refreshCacheStats()
                 _assetsReady.value = true
 
-                // Pre-fill starter demo sample if empty so user can test immediately or clear with 1 tap
                 if (_config.value.targetHashes.isBlank()) {
                     val md5Sample = loadedModes.firstOrNull { it.id == 0 }?.stHash ?: "8743b52063cd84097a65d1633f5c74f5"
                     updateHashes(md5Sample)
@@ -254,7 +253,7 @@ class HashcatRepository(private val appContext: Context) {
                     }
 
                     override fun onFinished(exitCode: Int, wasCancelled: Boolean) {
-                        refreshPotfile()
+                        runCatching { refreshPotfile() }
                         refreshCacheStats()
                         _sessionState.value = when {
                             wasCancelled -> SessionState.STOPPED
@@ -331,8 +330,10 @@ class HashcatRepository(private val appContext: Context) {
     }
 
     fun clearPotfile() {
-        assets.clearPotfile()
-        refreshPotfile()
+        runCatching {
+            assets.clearPotfile()
+            refreshPotfile()
+        }
         appendLog("Cleared hashcat.potfile", LogLevel.INFO)
     }
 
@@ -347,7 +348,11 @@ class HashcatRepository(private val appContext: Context) {
     }
 
     fun refreshPotfile() {
-        _potfileEntries.value = assets.readPotfileEntries()
+        runCatching {
+            _potfileEntries.value = assets.readPotfileEntries()
+        }.onFailure { err ->
+            appendLog("Potfile read failed: ${err.message}", LogLevel.WARN)
+        }
     }
 
     private fun refreshPresetFiles() {
