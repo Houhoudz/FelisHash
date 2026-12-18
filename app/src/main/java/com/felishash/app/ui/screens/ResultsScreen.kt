@@ -52,8 +52,14 @@ fun ResultsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val crackedThisRun by vm.crackedThisRun.collectAsState()
-    val potfileEntries by vm.potfileEntries.collectAsState()
+    val crackedThisRunRaw by vm.crackedThisRun.collectAsState()
+    val potfileEntriesRaw by vm.potfileEntries.collectAsState()
+
+    // Deduplicate before touching LazyColumn: duplicate entries in the
+    // potfile (hashcat + app both appending, or a session that finished
+    // naturally) used to crash Compose with "Key was already used".
+    val crackedThisRun = crackedThisRunRaw.distinctBy { "${it.hash}:${it.plaintext}" }
+    val potfileEntries = potfileEntriesRaw.distinctBy { "${it.hash}:${it.plaintext}" }
 
     val copyText: (String, String) -> Unit = { label, value ->
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
