@@ -126,22 +126,44 @@ class HashcatAssetManager(private val context: Context) {
             BundledPresetFile(sanitized, dest.absolutePath, dest.length())
         }
 
+    /**
+     * Reads the potfile safely.
+     *
+     * - Any I/O failure returns an empty list instead of crashing.
+     * - Lines without a valid "hash:plaintext" shape are skipped.
+     * - Duplicate entries are removed (a finished run can leave the same
+     *   "hash:plaintext" written more than once; Compose would otherwise
+     *   crash on a duplicate LazyColumn key).
+     * - The newest entries stay first (the reversed order is preserved).
+     */
     fun readPotfileEntries(): List<CrackedEntry> {
         if (!potfile.exists()) return emptyList()
-        return potfile.readLines(Charsets.UTF_8)
-            .mapNotNull { line ->
+        return try {
+            val seen = HashSet<String>()
+            val out = ArrayList<CrackedEntry>()
+            potfile.readLines(Charsets.UTF_8).forEach { raw ->
+                val line = raw.trim()
+                if (line.isEmpty()) return@forEach
                 val idx = line.lastIndexOf(':')
-                if (idx <= 0 || idx >= line.length) null
-                else CrackedEntry(
-                    hash = line.substring(0, idx),
-                    plaintext = line.substring(idx + 1)
-                )
+                if (idx <= 0 || idx >= line.length - 1) return@forEach
+                val hash = line.substring(0, idx).trim()
+                val plain = line.substring(idx + 1).trim()
+                if (hash.isEmpty() || plain.isEmpty()) return@forEach
+                val key = "$hash\u0000$plain"
+                if (seen.add(key)) {
+                    out.add(CrackedEntry(hash = hash, plaintext = plain))
+                }
             }
-            .reversed()
+            out.reversed()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     fun clearPotfile() {
-        if (potfile.exists()) potfile.delete()
+        runCatching {
+            if (potfile.exists()) potfile.delete()
+        }
     }
 
     fun clearKernelCache(): Long {
